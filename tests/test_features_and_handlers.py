@@ -908,10 +908,10 @@ def test_post_init_register_handlers_and_no_admin_checks() -> None:
     assert len(added) >= 18
 
     # Ensure no admin-only permission checks exist anywhere in handlers or scheduler_service.
-    for filename in ("handlers.py", "scheduler_service.py"):
-        src = (REPO_ROOT / filename).read_text(encoding="utf-8")
+    for path in (*sorted((REPO_ROOT / "handlers").glob("*.py")), REPO_ROOT / "scheduler_service.py"):
+        src = path.read_text(encoding="utf-8")
         for forbidden in ("get_chat_member", "get_chat_administrators", "ADMINISTRATOR", "is_admin"):
-            assert forbidden not in src, f"Unexpected admin check {forbidden!r} in {filename}"
+            assert forbidden not in src, f"Unexpected admin check {forbidden!r} in {path.relative_to(REPO_ROOT)}"
 
     # Sanity: BOT_COMMANDS use valid Telegram lowercase names without leading slash.
     for cmd in handlers.BOT_COMMANDS:
