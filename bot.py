@@ -16,7 +16,11 @@ from telegram.ext import Application
 
 from handlers import post_init, register_handlers
 from istu_parser import IstuScheduleParser
-from scheduler_service import dispatch_due_reminders_job, sync_all_linked_groups_job
+from scheduler_service import (
+    AUTO_SYNC_INTERVAL_SECONDS,
+    dispatch_due_reminders_job,
+    sync_all_linked_groups_job,
+)
 from storage import ScheduleStorage
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -115,7 +119,7 @@ def main() -> None:
     )
     app.job_queue.run_repeating(
         sync_all_linked_groups_job,
-        interval=12 * 3600,
+        interval=AUTO_SYNC_INTERVAL_SECONDS,
         first=30,
         name="sync_linked_groups",
     )

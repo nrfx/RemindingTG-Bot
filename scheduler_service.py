@@ -27,6 +27,7 @@ from storage import ScheduleStorage
 
 logger = logging.getLogger(__name__)
 
+AUTO_SYNC_INTERVAL_SECONDS = 3 * 3600
 _DEFAULT_SYNC_TZ = "Asia/Irkutsk"
 _WEEK_SYNC_PAUSE_SECONDS = 0.4
 _GROUP_SYNC_PAUSE_SECONDS = 1.5
