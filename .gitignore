@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.env
+schedule.json
+schedule.db
+schedule.db-shm
+schedule.db-wal
+*.tmp
+*.bak
+.pytest_cache/
+.vscode/
+.idea/
