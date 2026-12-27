@@ -23,10 +23,12 @@ from .common import (
     _format_lesson_entry,
     _format_location_badge,
     _format_mode_badge,
+    _format_subgroup_badge,
     _get_storage,
     _is_valid_http_url,
     _send_chunks,
     _today_local,
+    _truncate,
     _unique_url_buttons,
 )
 
@@ -53,6 +55,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /schedule — расписание на текущую неделю\n\n"
         "⚙️ <b>Настройки и ссылки:</b>\n"
         "• /settings — режим (онлайн/все), таймзона, топик, за сколько минут\n"
+        "• /subgroup — выбор подгруппы, переопределения и топики подгрупп\n"
         "• /link Предмет https://... — привязать ссылку к предмету\n"
         "• /links · /unlink Предмет — управление ссылками\n"
         "• /override — исключения уведомлений по предметам\n\n"
@@ -97,10 +100,15 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             sync_note = "резерв из кэша"
         lines.append(
             f"👥 {_escape_html(chat.group_name or chat.group_id)} · "
-            f"{_format_mode_badge(chat.notify_mode)} · <i>{sync_note}</i>"
+            f"{_format_mode_badge(chat.notify_mode)} · "
+            f"{_format_subgroup_badge(chat.subgroup_filter)} · <i>{sync_note}</i>"
         )
     else:
-        lines.append(f"{_format_mode_badge(chat.notify_mode)} · <i>группа не привязана (/setgroup)</i>")
+        lines.append(
+            f"{_format_mode_badge(chat.notify_mode)} · "
+            f"{_format_subgroup_badge(chat.subgroup_filter)} · "
+            "<i>группа не привязана (/setgroup)</i>"
+        )
 
     lessons = get_lessons_for_chat_date(storage, chat, today)
     lines.append("")
@@ -130,8 +138,8 @@ async def cmd_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     today = now_local.date()
     paused, pause_label = is_chat_paused(storage, chat, today)
 
-    next_reminded: tuple[LessonView, date, datetime] | None = None
-    next_any: tuple[LessonView, date, datetime] | None = None
+    reminded_group: list[tuple[LessonView, date, datetime]] = []
+    any_group: list[tuple[LessonView, date, datetime]] = []
 
     for offset in range(_LOOKAHEAD_DAYS + 1):
         target_date = today + timedelta(days=offset)
@@ -141,24 +149,31 @@ async def cmd_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             except ValueError:
                 continue
             lesson_dt = _handlers_pkg.datetime.combine(target_date, lesson_t, tzinfo=tz)
-            if lesson_dt <= now_local:
+            if lesson_dt <= now_local or lv.is_skipped:
                 continue
-            if lv.is_skipped:
-                continue
-            if next_any is None:
-                next_any = (lv, target_date, lesson_dt)
+            if not any_group:
+                any_group.append((lv, target_date, lesson_dt))
+            elif (target_date, lv.time) == (any_group[0][1], any_group[0][0].time):
+                any_group.append((lv, target_date, lesson_dt))
             if lv.should_remind:
-                next_reminded = (lv, target_date, lesson_dt)
-                break
-        if next_reminded is not None:
+                if not reminded_group:
+                    reminded_group.append((lv, target_date, lesson_dt))
+                elif (target_date, lv.time) == (
+                    reminded_group[0][1],
+                    reminded_group[0][0].time,
+                ):
+                    reminded_group.append((lv, target_date, lesson_dt))
+                else:
+                    break
+        if reminded_group:
             break
 
     header_lines: list[str] = []
     if paused:
         header_lines.append(f"⏸ <i>Напоминания на паузе ({_escape_html(pause_label or '')}).</i>\n")
 
-    chosen = next_reminded or next_any
-    if chosen is None:
+    chosen_group = reminded_group or any_group
+    if not chosen_group:
         header_lines.append(f"📭 В ближайшие {_LOOKAHEAD_DAYS} дней пар не найдено.")
         if not chat.group_id:
             header_lines.append("Можно привязать группу командой /setgroup или добавить пару через /add.")
@@ -169,7 +184,7 @@ async def cmd_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    lv, target_date, lesson_dt = chosen
+    lv, target_date, lesson_dt = chosen_group[0]
     day_name = DAYS_RU_FULL.get(ptb_weekday(target_date), "")
     delta_days = (target_date - today).days
     if delta_days == 0:
@@ -181,28 +196,61 @@ async def cmd_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     countdown = _format_countdown(lesson_dt - now_local)
     lines = list(header_lines)
-    if next_reminded is None:
-        lines.append(
-            "🔕 <b>Ближайших пар с напоминанием нет</b> "
-            "(ниже ближайшая пара без уведомления):\n"
-        )
+
+    if len(chosen_group) == 1:
+        if not reminded_group:
+            lines.append(
+                "🔕 <b>Ближайших пар с напоминанием нет</b> "
+                "(ниже ближайшая пара без уведомления):\n"
+            )
+        else:
+            lines.append("⏭ <b>Ближайшая пара</b>\n")
+
+        lines.append(f"📅 {_escape_html(when_label)} в <b>{_escape_html(lv.time)}</b> ({countdown})")
+        type_tag = f" ({_escape_html(lv.lesson_type)})" if lv.lesson_type else ""
+        lines.append(f"📘 <b>{_escape_html(lv.subject)}</b>{type_tag}")
+        lines.append(_format_location_badge(lv))
+        if lv.subgroup:
+            lines.append(f"👥 {_escape_html(lv.subgroup)}")
+        if lv.teacher:
+            lines.append(f"👤 {_escape_html(lv.teacher)}")
+
+        markup: InlineKeyboardMarkup | None = None
+        if _is_valid_http_url(lv.effective_url):
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔗 Подключиться", url=lv.effective_url.strip())]]
+            )
     else:
-        lines.append("⏭ <b>Ближайшая пара</b>\n")
+        if not reminded_group:
+            lines.append(
+                "🔕 <b>Ближайших пар с напоминанием нет</b> "
+                "(ниже ближайшие пары без уведомления):\n"
+            )
+        else:
+            lines.append("⏭ <b>Ближайшие пары</b>\n")
 
-    lines.append(f"📅 {_escape_html(when_label)} в <b>{_escape_html(lv.time)}</b> ({countdown})")
-    type_tag = f" ({_escape_html(lv.lesson_type)})" if lv.lesson_type else ""
-    lines.append(f"📘 <b>{_escape_html(lv.subject)}</b>{type_tag}")
-    lines.append(_format_location_badge(lv))
-    if lv.subgroup:
-        lines.append(f"👥 {_escape_html(lv.subgroup)}")
-    if lv.teacher:
-        lines.append(f"👤 {_escape_html(lv.teacher)}")
-
-    markup: InlineKeyboardMarkup | None = None
-    if _is_valid_http_url(lv.effective_url):
-        markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🔗 Подключиться", url=lv.effective_url.strip())]]
-        )
+        lines.append(f"📅 {_escape_html(when_label)} в <b>{_escape_html(lv.time)}</b> ({countdown})")
+        btn_rows: list[list[InlineKeyboardButton]] = []
+        for item_lv, _, _ in chosen_group:
+            sub_label = item_lv.subgroup.strip() if item_lv.subgroup.strip() else "общая пара"
+            type_tag = f" ({_escape_html(item_lv.lesson_type)})" if item_lv.lesson_type else ""
+            lines.append("")
+            lines.append(f"📘 <b>{_escape_html(item_lv.subject)}</b>{type_tag}")
+            lines.append(f"👥 <b>{_escape_html(sub_label)}</b>")
+            lines.append(_format_location_badge(item_lv))
+            if item_lv.teacher:
+                lines.append(f"👤 {_escape_html(item_lv.teacher)}")
+            if _is_valid_http_url(item_lv.effective_url):
+                sub_short = _truncate(sub_label, 24)
+                subj_limit = min(26, max(12, 54 - len(sub_short)))
+                btn_label = _truncate(
+                    f"🔗 {_truncate(item_lv.subject, subj_limit)} ({sub_short})",
+                    60,
+                )
+                btn_rows.append(
+                    [InlineKeyboardButton(btn_label, url=item_lv.effective_url.strip())]
+                )
+        markup = InlineKeyboardMarkup(btn_rows) if btn_rows else None
 
     await update.effective_message.reply_text(
         "\n".join(lines),
@@ -237,10 +285,15 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             sync_note = "резерв из кэша"
         lines.append(
             f"👥 {_escape_html(chat.group_name or chat.group_id)} · "
-            f"{_format_mode_badge(chat.notify_mode)} · <i>{sync_note}</i>"
+            f"{_format_mode_badge(chat.notify_mode)} · "
+            f"{_format_subgroup_badge(chat.subgroup_filter)} · <i>{sync_note}</i>"
         )
     else:
-        lines.append(f"{_format_mode_badge(chat.notify_mode)} · <i>группа не привязана (/setgroup)</i>")
+        lines.append(
+            f"{_format_mode_badge(chat.notify_mode)} · "
+            f"{_format_subgroup_badge(chat.subgroup_filter)} · "
+            "<i>группа не привязана (/setgroup)</i>"
+        )
 
     has_any = False
     for offset in range(7):

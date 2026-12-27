@@ -16,6 +16,7 @@ from .common import (
     _extract_args_text,
     _format_lead_minutes,
     _format_mode_badge,
+    _format_subgroup_badge,
     _get_storage,
     _today_local,
 )
@@ -72,6 +73,7 @@ def _build_settings_view(
     text = (
         "⚙️ <b>Настройки чата</b>\n\n"
         f"👥 <b>Группа:</b> {group_line}\n"
+        f"👥 <b>Подгруппа:</b> {_format_subgroup_badge(chat.subgroup_filter)}\n"
         f"🔔 <b>Режим:</b> {_format_mode_badge(chat.notify_mode)}\n"
         f"⏰ <b>Напоминания:</b> {_format_lead_minutes(chat.reminder_minutes)}\n"
         f"🕐 <b>Часовой пояс:</b> <code>{_escape_html(chat.timezone)}</code>\n"
@@ -109,7 +111,10 @@ def _build_settings_view(
             InlineKeyboardButton("🕐 Часовой пояс", callback_data="set:tzmenu"),
             InlineKeyboardButton("🎯 Исключения", callback_data="set:ovr"),
         ],
-        [InlineKeyboardButton("⏸ Пауза", callback_data="set:pause")],
+        [
+            InlineKeyboardButton("👥 Подгруппы", callback_data="set:sub"),
+            InlineKeyboardButton("⏸ Пауза", callback_data="set:pause"),
+        ],
         topic_row,
     ]
     return text, InlineKeyboardMarkup(keyboard)

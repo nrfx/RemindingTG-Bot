@@ -39,6 +39,7 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("skip", "Пропустить пару один раз"),
     BotCommand("pause", "Поставить напоминания на паузу"),
     BotCommand("resume", "Возобновить напоминания"),
+    BotCommand("subgroup", "Выбор подгруппы и топиков"),
     BotCommand("settings", "Настройки бота"),
 ]
 
@@ -70,6 +71,12 @@ def _today_local(chat: ChatSettings) -> date:
 
 def _format_mode_badge(mode: str) -> str:
     return "🌐 Только онлайн" if mode == "online" else "📚 Все пары"
+
+
+def _format_subgroup_badge(value: str) -> str:
+    if not value or value == "all":
+        return "все подгруппы"
+    return f"подгруппа {value}"
 
 
 def _format_lead_minutes(leads: list[int]) -> str:

@@ -22,7 +22,7 @@ from academic_calendar import (
     week_monday_for,
 )
 from istu_parser import IstuScheduleParser, ParserError
-from models import ChatSettings, is_online_location
+from models import ChatSettings, extract_subgroup_number, is_online_location
 from storage import ScheduleStorage
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,7 @@ def get_lessons_for_chat_date(
     expected_parity = "even" if is_even_academic_week(target_date) else "odd"
 
     views: list[LessonView] = []
+    sub_topics = storage.get_subgroup_topics(chat.chat_id)
 
     if chat.group_id:
         monday_iso = week_monday_for(target_date).isoformat()
@@ -108,6 +109,19 @@ def get_lessons_for_chat_date(
             ]
 
         for sl in synced_lessons:
+            sub_num = extract_subgroup_number(sl.subgroup)
+            if sub_num is not None:
+                eff_sub = (
+                    storage.get_subject_subgroup(chat.chat_id, sl.subject)
+                    or chat.subgroup_filter
+                    or "all"
+                )
+                if eff_sub != "all" and sub_num != eff_sub:
+                    continue
+                lesson_thread_id = sub_topics.get(sub_num, chat.thread_id)
+            else:
+                lesson_thread_id = chat.thread_id
+
             occurrence_key = f"s:{sl.card_id}"
             subject_link = storage.get_link_for_subject(chat.chat_id, sl.subject)
             effective_url = (subject_link or sl.built_in_url or "").strip()
@@ -132,7 +146,7 @@ def get_lessons_for_chat_date(
                         storage, chat, "synced", sl.subject, is_online
                     ),
                     is_skipped=storage.is_skipped(chat.chat_id, occurrence_key, date_iso),
-                    thread_id=chat.thread_id,
+                    thread_id=lesson_thread_id,
                 )
             )
 
@@ -244,6 +258,117 @@ def format_reminder_message(
     return "\n".join(lines), markup
 
 
+def _truncate_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def format_combined_reminder_message(
+    lessons: list[LessonView],
+    lead_minutes: int,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Format a combined HTML reminder for multiple lessons sharing time and topic."""
+    if not lessons:
+        raise ValueError("lessons cannot be empty")
+    if len(lessons) == 1:
+        return format_reminder_message(lessons[0], lead_minutes)
+
+    if lead_minutes == 0:
+        header = "🔔 <b>Пары начинаются прямо сейчас!</b>"
+    else:
+        header = (
+            f"⏰ <b>Напоминание!</b>\n\n"
+            f"Через <b>{lead_minutes} мин</b> начнутся занятия:"
+        )
+
+    blocks: list[str] = []
+    btn_rows: list[list[InlineKeyboardButton]] = []
+    for lv in lessons:
+        sub_label = lv.subgroup.strip() if lv.subgroup.strip() else "общая пара"
+        subject_line = f"📘 <b>{html.escape(lv.subject)}</b>"
+        if lv.lesson_type:
+            subject_line += f" ({html.escape(lv.lesson_type)})"
+
+        block = [subject_line, f"👥 <b>{html.escape(sub_label)}</b>"]
+        if lv.teacher:
+            block.append(f"👤 {html.escape(lv.teacher)}")
+        if lv.room:
+            prefix = "🌐" if lv.is_online else "🚪"
+            block.append(f"{prefix} {html.escape(lv.room)}")
+        elif lv.is_online:
+            block.append("🌐 Онлайн")
+        blocks.append("\n".join(block))
+
+        if _is_http_url(lv.effective_url):
+            sub_short = _truncate_text(sub_label, 24)
+            subj_limit = min(26, max(12, 54 - len(sub_short)))
+            btn_label = _truncate_text(
+                f"🔗 {_truncate_text(lv.subject, subj_limit)} ({sub_short})",
+                60,
+            )
+            btn_rows.append(
+                [InlineKeyboardButton(btn_label, url=lv.effective_url.strip())]
+            )
+
+    text = (
+        header
+        + "\n\n"
+        + "\n\n".join(blocks)
+        + f"\n\n🕒 Начало: <b>{html.escape(lessons[0].time)}</b>"
+    )
+    markup = InlineKeyboardMarkup(btn_rows) if btn_rows else None
+    return text, markup
+
+
+async def _deliver_reminder(
+    bot,
+    storage: ScheduleStorage,
+    current_chat_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup | None,
+    thread_id: int | None,
+    occ_label: str,
+    lead_min: int,
+) -> tuple[bool, int, bool]:
+    try:
+        res = await send_message_safe(
+            bot,
+            storage,
+            current_chat_id,
+            text,
+            reply_markup=markup,
+            message_thread_id=thread_id,
+            return_retryable=True,
+        )
+    except (TimedOut, RetryAfter, httpx.HTTPError, TimeoutError, OSError) as exc:
+        logger.warning(
+            "Transient exception sending reminder for chat %s lesson %s lead %s: %s",
+            current_chat_id,
+            occ_label,
+            lead_min,
+            exc,
+        )
+        return False, current_chat_id, True
+    except NetworkError as exc:
+        # BadRequest inherits from NetworkError in PTB; treat BadRequest as permanent.
+        is_transient = not isinstance(exc, BadRequest)
+        logger.warning(
+            "%s error sending reminder for chat %s lesson %s lead %s: %s",
+            "Transient network" if is_transient else "Permanent BadRequest",
+            current_chat_id,
+            occ_label,
+            lead_min,
+            exc,
+        )
+        return False, current_chat_id, is_transient
+
+    if isinstance(res, tuple) and len(res) == 3:
+        return res
+    ok, new_chat_id = res
+    return ok, new_chat_id, False
+
+
 async def sync_group_schedule(
     parser: IstuScheduleParser,
     storage: ScheduleStorage,
@@ -330,12 +455,12 @@ async def dispatch_due_reminders_job(context: ContextTypes.DEFAULT_TYPE) -> None
                 date_iso = target_date.isoformat()
                 lessons = get_lessons_for_chat_date(storage, chat, target_date)
 
+                grouped: dict[tuple[str, int | None], list[LessonView]] = {}
                 for lesson in lessons:
                     if not lesson.should_remind or lesson.is_skipped:
                         continue
-
                     try:
-                        lesson_time = time.fromisoformat(lesson.time)
+                        time.fromisoformat(lesson.time)
                     except ValueError:
                         logger.warning(
                             "Skipping lesson %s with invalid time %r in chat %s",
@@ -344,7 +469,10 @@ async def dispatch_due_reminders_job(context: ContextTypes.DEFAULT_TYPE) -> None
                             current_chat_id,
                         )
                         continue
+                    grouped.setdefault((lesson.time, lesson.thread_id), []).append(lesson)
 
+                for (time_str, target_thread_id), due_group in grouped.items():
+                    lesson_time = time.fromisoformat(time_str)
                     lesson_dt = datetime.combine(target_date, lesson_time, tzinfo=tz)
                     for lead_min in chat.reminder_minutes:
                         remind_dt = lesson_dt - timedelta(minutes=lead_min)
@@ -352,72 +480,104 @@ async def dispatch_due_reminders_job(context: ContextTypes.DEFAULT_TYPE) -> None
                         if not (_REMINDER_EARLY_TOLERANCE <= delta <= _REMINDER_LATE_TOLERANCE):
                             continue
 
-                        if not storage.mark_reminder_sent(
-                            current_chat_id, lesson.occurrence_key, date_iso, lead_min
-                        ):
-                            continue
+                        merge_group = (chat.subgroup_filter == "all") or any(
+                            (
+                                storage.get_subject_subgroup(current_chat_id, lv.subject)
+                                or chat.subgroup_filter
+                            )
+                            == "all"
+                            for lv in due_group
+                        )
 
-                        text, markup = format_reminder_message(lesson, lead_min)
-                        try:
-                            res = await send_message_safe(
+                        if merge_group and len(due_group) >= 2:
+                            claimed: list[LessonView] = []
+                            for lv in due_group:
+                                if storage.mark_reminder_sent(
+                                    current_chat_id, lv.occurrence_key, date_iso, lead_min
+                                ):
+                                    claimed.append(lv)
+                            if not claimed:
+                                continue
+
+                            text, markup = format_combined_reminder_message(claimed, lead_min)
+                            occ_label = ",".join(lv.occurrence_key for lv in claimed)
+                            ok, new_chat_id, is_transient = await _deliver_reminder(
                                 context.bot,
                                 storage,
                                 current_chat_id,
                                 text,
-                                reply_markup=markup,
-                                message_thread_id=lesson.thread_id,
-                                return_retryable=True,
-                            )
-                        except (TimedOut, RetryAfter, httpx.HTTPError, TimeoutError, OSError) as exc:
-                            logger.warning(
-                                "Transient exception sending reminder for chat %s lesson %s lead %s: %s",
-                                current_chat_id,
-                                lesson.occurrence_key,
+                                markup,
+                                target_thread_id,
+                                occ_label,
                                 lead_min,
-                                exc,
                             )
-                            ok, new_chat_id, is_transient = False, current_chat_id, True
-                        except NetworkError as exc:
-                            # BadRequest inherits from NetworkError in PTB; treat BadRequest as permanent.
-                            is_transient = not isinstance(exc, BadRequest)
-                            logger.warning(
-                                "%s error sending reminder for chat %s lesson %s lead %s: %s",
-                                "Transient network" if is_transient else "Permanent BadRequest",
-                                current_chat_id,
-                                lesson.occurrence_key,
-                                lead_min,
-                                exc,
-                            )
-                            ok, new_chat_id = False, current_chat_id
+                            if new_chat_id != current_chat_id:
+                                current_chat_id = new_chat_id
+                            if not ok:
+                                if is_transient:
+                                    for lv in claimed:
+                                        storage.unmark_reminder_sent(
+                                            current_chat_id,
+                                            lv.occurrence_key,
+                                            date_iso,
+                                            lead_min,
+                                        )
+                                    logger.warning(
+                                        "Transient reminder delivery failure for chat %s lessons %s lead %s; unmarked for retry",
+                                        current_chat_id,
+                                        occ_label,
+                                        lead_min,
+                                    )
+                                else:
+                                    logger.warning(
+                                        "Reminder delivery failed for chat %s lessons %s lead %s",
+                                        current_chat_id,
+                                        occ_label,
+                                        lead_min,
+                                    )
                         else:
-                            if isinstance(res, tuple) and len(res) == 3:
-                                ok, new_chat_id, is_transient = res
-                            else:
-                                ok, new_chat_id = res
-                                is_transient = False
-
-                        if new_chat_id != current_chat_id:
-                            current_chat_id = new_chat_id
-                        if not ok:
-                            if is_transient:
-                                storage.unmark_reminder_sent(
+                            for lesson in due_group:
+                                if not storage.mark_reminder_sent(
                                     current_chat_id,
                                     lesson.occurrence_key,
                                     date_iso,
                                     lead_min,
-                                )
-                                logger.warning(
-                                    "Transient reminder delivery failure for chat %s lesson %s lead %s; unmarked for retry",
+                                ):
+                                    continue
+
+                                text, markup = format_reminder_message(lesson, lead_min)
+                                ok, new_chat_id, is_transient = await _deliver_reminder(
+                                    context.bot,
+                                    storage,
                                     current_chat_id,
+                                    text,
+                                    markup,
+                                    lesson.thread_id,
                                     lesson.occurrence_key,
                                     lead_min,
                                 )
-                            else:
-                                logger.warning(
-                                    "Reminder delivery failed for chat %s lesson %s lead %s",
-                                    current_chat_id,
-                                    lesson.occurrence_key,
-                                    lead_min,
-                                )
+                                if new_chat_id != current_chat_id:
+                                    current_chat_id = new_chat_id
+                                if not ok:
+                                    if is_transient:
+                                        storage.unmark_reminder_sent(
+                                            current_chat_id,
+                                            lesson.occurrence_key,
+                                            date_iso,
+                                            lead_min,
+                                        )
+                                        logger.warning(
+                                            "Transient reminder delivery failure for chat %s lesson %s lead %s; unmarked for retry",
+                                            current_chat_id,
+                                            lesson.occurrence_key,
+                                            lead_min,
+                                        )
+                                    else:
+                                        logger.warning(
+                                            "Reminder delivery failed for chat %s lesson %s lead %s",
+                                            current_chat_id,
+                                            lesson.occurrence_key,
+                                            lead_min,
+                                        )
         except Exception:
             logger.exception("Error dispatching reminders for chat %s", chat.chat_id)

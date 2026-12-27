@@ -100,6 +100,15 @@ def is_online_location(room: str, subject: str = "", built_in_url: str = "") -> 
     return False
 
 
+def extract_subgroup_number(subgroup: str) -> str | None:
+    """Extract normalized positive subgroup number (e.g. 'подгруппа 1' -> '1')."""
+    match = re.search(r"(\d+)", subgroup or "")
+    if not match:
+        return None
+    num = int(match.group(1))
+    return str(num) if num > 0 else None
+
+
 @dataclass(slots=True)
 class Institute:
     id: str
@@ -153,6 +162,7 @@ class ChatSettings:
     thread_id: int | None
     paused_until: str | None
     is_active: bool
+    subgroup_filter: str = "all"
 
 
 @dataclass(slots=True)

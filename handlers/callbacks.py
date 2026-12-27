@@ -44,6 +44,13 @@ from .settings import (
     _build_tz_menu,
     _parse_lead_minutes_csv,
 )
+from .subgroups import (
+    _build_subgroup_menu_view,
+    _build_subgroup_subject_list_view,
+    _build_subgroup_subject_view,
+    _get_subgroup_subjects,
+    _normalize_digits_token,
+)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -244,6 +251,147 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "set:pause":
         await query.answer()
         text, markup = _build_pause_view(storage, chat)
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data == "set:sub":
+        await query.answer()
+        text, markup = _build_subgroup_menu_view(
+            storage, chat, chat_type=str(update.effective_chat.type)
+        )
+        await _safe_edit_message(query, text, markup)
+        return
+
+    # ── Subgroups ──
+    if data == "sub:menu":
+        await query.answer()
+        text, markup = _build_subgroup_menu_view(
+            storage, chat, chat_type=str(update.effective_chat.type)
+        )
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data.startswith("sub:set:"):
+        raw_val = data[8:].strip().lower()
+        chat_type = str(update.effective_chat.type)
+        if raw_val == "all":
+            chat = storage.update_chat_settings(chat_id, subgroup_filter="all")
+            await query.answer("Фильтр: все подгруппы")
+        else:
+            num = _normalize_digits_token(raw_val)
+            available = storage.list_group_subgroups(chat.group_id)
+            if num is None or num not in available:
+                await query.answer(
+                    "Эта подгруппа не найдена в расписании группы.",
+                    show_alert=True,
+                )
+            else:
+                chat = storage.update_chat_settings(chat_id, subgroup_filter=num)
+                await query.answer(f"Фильтр: подгруппа {num}")
+        text, markup = _build_subgroup_menu_view(storage, chat, chat_type=chat_type)
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data == "sub:subj_list":
+        await query.answer()
+        text, markup = _build_subgroup_subject_list_view(storage, context, chat_id)
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data.startswith("sub:sset:"):
+        parts = data.split(":")
+        if len(parts) != 4:
+            await query.answer("Некорректное действие.", show_alert=True)
+            return
+        try:
+            idx = int(parts[2])
+        except ValueError:
+            await query.answer("Некорректный предмет.", show_alert=True)
+            return
+        subjects = context.application.bot_data.get("sub_subjects", {}).get(chat_id)
+        if not subjects:
+            subjects = _get_subgroup_subjects(storage, context, chat_id)
+        if not (0 <= idx < len(subjects)):
+            await query.answer("Список устарел, откройте /subgroup снова.", show_alert=True)
+            text, markup = _build_subgroup_subject_list_view(storage, context, chat_id)
+            await _safe_edit_message(query, text, markup)
+            return
+        subject = subjects[idx]
+        raw_val = parts[3].strip().lower()
+        if raw_val == "all":
+            storage.set_subject_subgroup(chat_id, subject, "all")
+            await query.answer("Для предмета: все подгруппы")
+        elif raw_val == "default":
+            storage.set_subject_subgroup(chat_id, subject, None)
+            await query.answer("Для предмета: по умолчанию чата")
+        else:
+            num = _normalize_digits_token(raw_val)
+            available = storage.list_group_subgroups(chat.group_id)
+            if num is None or num not in available:
+                await query.answer(
+                    "Эта подгруппа не найдена в расписании группы.",
+                    show_alert=True,
+                )
+                return
+            storage.set_subject_subgroup(chat_id, subject, num)
+            await query.answer(f"Для предмета: подгруппа {num}")
+        text, markup = _build_subgroup_subject_view(storage, chat, idx, subject)
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data.startswith("sub:s:"):
+        await query.answer()
+        try:
+            idx = int(data[6:])
+        except ValueError:
+            return
+        subjects = context.application.bot_data.get("sub_subjects", {}).get(chat_id)
+        if not subjects:
+            subjects = _get_subgroup_subjects(storage, context, chat_id)
+        if not (0 <= idx < len(subjects)):
+            text, markup = _build_subgroup_subject_list_view(storage, context, chat_id)
+            await _safe_edit_message(query, text, markup)
+            return
+        text, markup = _build_subgroup_subject_view(storage, chat, idx, subjects[idx])
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data.startswith("sub:top_clr:"):
+        num = _normalize_digits_token(data[12:])
+        if num is None:
+            await query.answer("Некорректный номер подгруппы.", show_alert=True)
+            return
+        storage.set_subgroup_topic(chat_id, num, None)
+        await query.answer(f"Топик подгруппы {num} сброшен.")
+        text, markup = _build_subgroup_menu_view(
+            storage, chat, chat_type=str(update.effective_chat.type)
+        )
+        await _safe_edit_message(query, text, markup)
+        return
+
+    if data.startswith("sub:top:"):
+        chat_type = str(update.effective_chat.type)
+        if chat_type == "private":
+            await query.answer("Топики доступны только в супергруппах.", show_alert=True)
+            return
+        num = _normalize_digits_token(data[8:])
+        available = storage.list_group_subgroups(chat.group_id)
+        if num is None or num not in available:
+            await query.answer(
+                "Эта подгруппа не найдена в расписании группы.",
+                show_alert=True,
+            )
+            return
+        thread_id = getattr(query.message, "message_thread_id", None)
+        if thread_id is None:
+            await query.answer(
+                "Откройте /subgroup внутри нужного топика форума.",
+                show_alert=True,
+            )
+            return
+        storage.set_subgroup_topic(chat_id, num, thread_id)
+        await query.answer(f"Подгруппа {num} → топик {thread_id}")
+        text, markup = _build_subgroup_menu_view(storage, chat, chat_type=chat_type)
         await _safe_edit_message(query, text, markup)
         return
 

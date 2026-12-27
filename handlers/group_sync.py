@@ -185,19 +185,34 @@ async def _bind_and_sync_group(
     group_id: str,
     group_name: str,
 ) -> str:
+    had_other_group = chat.group_id is not None and chat.group_id != group_id
+    if chat.group_id != group_id:
+        storage.reset_subgroup_settings(chat.chat_id)
     storage.update_chat_settings(chat.chat_id, group_id=group_id, group_name=group_name)
+    prefix_note = (
+        "ℹ️ Группа изменена: настройки подгрупп, переопределения по предметам и "
+        "привязки топиков подгрупп сброшены."
+        if had_other_group
+        else ""
+    )
     today = _today_local(chat)
     try:
         cur_count, next_count = await sync_group_schedule(parser, storage, group_id, today)
     except ParserError as exc:
         logger.warning("Initial sync failed for group %s: %s", group_id, exc)
+        prefix = f"{prefix_note}\n" if prefix_note else ""
         return (
-            f"✅ Группа <b>{_escape_html(group_name)}</b> привязана, "
+            f"{prefix}✅ Группа <b>{_escape_html(group_name)}</b> привязана, "
             "но не удалось сразу загрузить расписание.\n"
             f"Причина: {_escape_html(str(exc))}\n"
             "Попробуйте позже командой /sync."
         )
-    return _render_sync_result_message(group_name, cur_count, next_count)
+    return _render_sync_result_message(
+        group_name,
+        cur_count,
+        next_count,
+        prefix_note=prefix_note,
+    )
 
 
 async def cmd_setgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -335,5 +350,6 @@ async def cmd_ungroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     storage.clear_group_for_chat(chat_id)
     await update.effective_message.reply_text(
-        "✅ Группа отвязана. Ручные пары и сохранённые ссылки остались без изменений."
+        "✅ Группа отвязана, настройки подгрупп сброшены. "
+        "Ручные пары и сохранённые ссылки остались без изменений."
     )

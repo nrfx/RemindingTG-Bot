@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 from datetime import date, datetime, timedelta, timezone
@@ -19,6 +20,7 @@ from models import (
     StudyGroup,
     SyncedLesson,
     WeekSchedule,
+    extract_subgroup_number,
     normalize_subject,
     normalize_time_str,
 )
@@ -28,6 +30,9 @@ logger = logging.getLogger(__name__)
 _VALID_NOTIFY_MODES = ("online", "all")
 _VALID_PARITIES = ("all", "even", "odd")
 _VALID_OVERRIDE_MODES = ("always", "ignore")
+_ALL_SUBGROUP_TOKENS = frozenset({"all", "все", "всё"})
+_DEFAULT_SUBGROUP_TOKENS = frozenset({"default", "reset", "сброс", "авто"})
+_DIGITS_RE = re.compile(r"^[0-9]+$")
 _UPDATABLE_CHAT_FIELDS = frozenset(
     {
         "timezone",
@@ -38,8 +43,30 @@ _UPDATABLE_CHAT_FIELDS = frozenset(
         "thread_id",
         "paused_until",
         "is_active",
+        "subgroup_filter",
     }
 )
+
+
+def _normalize_subgroup_num(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"Invalid subgroup number: {value!r}")
+    cleaned = str(value).strip()
+    if not _DIGITS_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid subgroup number: {value!r}")
+    num = int(cleaned)
+    if num <= 0:
+        raise ValueError(f"Subgroup number must be positive: {value!r}")
+    return str(num)
+
+
+def _normalize_subgroup_filter(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"Invalid subgroup_filter: {value!r}")
+    cleaned = str(value).strip().lower()
+    if cleaned == "all":
+        return "all"
+    return _normalize_subgroup_num(cleaned)
 
 
 def _utc_now_iso() -> str:
@@ -128,6 +155,16 @@ def _row_to_chat_settings(
         minutes = list(default_minutes)
 
     notify_mode = row["notify_mode"] if row["notify_mode"] in _VALID_NOTIFY_MODES else "online"
+    raw_sub = row["subgroup_filter"]
+    try:
+        subgroup_filter = _normalize_subgroup_filter(raw_sub) if raw_sub is not None else "all"
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid stored subgroup_filter %r for chat %s; using 'all'",
+            raw_sub,
+            row["chat_id"],
+        )
+        subgroup_filter = "all"
     return ChatSettings(
         chat_id=int(row["chat_id"]),
         timezone=str(row["timezone"]),
@@ -138,6 +175,7 @@ def _row_to_chat_settings(
         thread_id=int(row["thread_id"]) if row["thread_id"] is not None else None,
         paused_until=row["paused_until"],
         is_active=bool(row["is_active"]),
+        subgroup_filter=subgroup_filter,
     )
 
 
@@ -239,7 +277,8 @@ class ScheduleStorage:
                         thread_id INTEGER,
                         paused_until TEXT,
                         is_active INTEGER NOT NULL DEFAULT 1,
-                        updated_at TEXT
+                        updated_at TEXT,
+                        subgroup_filter TEXT NOT NULL DEFAULT 'all'
                     );
 
                     CREATE TABLE IF NOT EXISTS manual_lessons (
@@ -294,6 +333,21 @@ class ScheduleStorage:
                         PRIMARY KEY (chat_id, subject_key)
                     );
 
+                    CREATE TABLE IF NOT EXISTS subject_subgroups (
+                        chat_id INTEGER NOT NULL,
+                        subject_key TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        subgroup TEXT NOT NULL,
+                        PRIMARY KEY (chat_id, subject_key)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS subgroup_topics (
+                        chat_id INTEGER NOT NULL,
+                        subgroup_num TEXT NOT NULL,
+                        thread_id INTEGER NOT NULL,
+                        PRIMARY KEY (chat_id, subgroup_num)
+                    );
+
                     CREATE TABLE IF NOT EXISTS skipped_occurrences (
                         chat_id INTEGER NOT NULL,
                         occurrence_key TEXT NOT NULL,
@@ -342,6 +396,15 @@ class ScheduleStorage:
                         ON chats(is_active, group_id);
                     """
                 )
+            with conn:
+                chat_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(chats)").fetchall()
+                }
+                if "subgroup_filter" not in chat_cols:
+                    conn.execute(
+                        "ALTER TABLE chats ADD COLUMN subgroup_filter TEXT NOT NULL DEFAULT 'all'"
+                    )
 
     def close(self) -> None:
         """Close the SQLite connection (idempotent)."""
@@ -561,12 +624,17 @@ class ScheduleStorage:
                         else old_row["paused_until"]
                     )
                     merged_active = 1 if (new_row["is_active"] or old_row["is_active"]) else 0
+                    merged_subgroup_filter = (
+                        new_row["subgroup_filter"]
+                        if (new_row["subgroup_filter"] != "all" or new_row["group_id"] is not None)
+                        else old_row["subgroup_filter"]
+                    )
 
                     conn.execute(
                         """
                         UPDATE chats
                         SET group_id = ?, group_name = ?, thread_id = ?,
-                            paused_until = ?, is_active = ?, updated_at = ?
+                            paused_until = ?, is_active = ?, subgroup_filter = ?, updated_at = ?
                         WHERE chat_id = ?
                         """,
                         (
@@ -575,6 +643,7 @@ class ScheduleStorage:
                             merged_thread_id,
                             merged_paused_until,
                             merged_active,
+                            merged_subgroup_filter,
                             now_iso,
                             new_id,
                         ),
@@ -605,6 +674,26 @@ class ScheduleStorage:
                     (new_id, old_id),
                 )
                 conn.execute("DELETE FROM subject_overrides WHERE chat_id = ?", (old_id,))
+
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO subject_subgroups (chat_id, subject_key, display_name, subgroup)
+                    SELECT ?, subject_key, display_name, subgroup
+                    FROM subject_subgroups WHERE chat_id = ?
+                    """,
+                    (new_id, old_id),
+                )
+                conn.execute("DELETE FROM subject_subgroups WHERE chat_id = ?", (old_id,))
+
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO subgroup_topics (chat_id, subgroup_num, thread_id)
+                    SELECT ?, subgroup_num, thread_id
+                    FROM subgroup_topics WHERE chat_id = ?
+                    """,
+                    (new_id, old_id),
+                )
+                conn.execute("DELETE FROM subgroup_topics WHERE chat_id = ?", (old_id,))
 
                 conn.execute(
                     """
@@ -645,6 +734,7 @@ class ScheduleStorage:
                     thread_id=None,
                     paused_until=None,
                     is_active=True,
+                    subgroup_filter="all",
                 )
             return _row_to_chat_settings(row, self.default_reminder_minutes)
 
@@ -695,6 +785,10 @@ class ScheduleStorage:
                         updates["paused_until"] = str(pu).strip() if pu is not None else None
                     if "is_active" in kwargs:
                         updates["is_active"] = 1 if bool(kwargs["is_active"]) else 0
+                    if "subgroup_filter" in kwargs:
+                        updates["subgroup_filter"] = _normalize_subgroup_filter(
+                            kwargs["subgroup_filter"]
+                        )
 
                     updates["updated_at"] = _utc_now_iso()
                     assignments = ", ".join(f"{col} = ?" for col in updates)
@@ -745,8 +839,10 @@ class ScheduleStorage:
         self.update_chat_settings(chat_id, is_active=True)
 
     def clear_group_for_chat(self, chat_id: int) -> ChatSettings:
-        """Unlink any IRNITU group from chat_id."""
-        return self.update_chat_settings(chat_id, group_id=None, group_name=None)
+        """Unlink any IRNITU group from chat_id and reset subgroup settings."""
+        with self._lock:
+            self.reset_subgroup_settings(chat_id)
+            return self.update_chat_settings(chat_id, group_id=None, group_name=None)
 
     # ───────────────────── Manual lessons ────────────────────
 
@@ -1320,7 +1416,193 @@ class ScheduleStorage:
             ).fetchall():
                 _record(row["display_name"])
 
+            for row in conn.execute(
+                "SELECT display_name FROM subject_subgroups WHERE chat_id = ?",
+                (cid,),
+            ).fetchall():
+                _record(row["display_name"])
+
         return [by_key[k] for k in sorted(by_key)]
+
+    # ─────────────── Subgroups & subgroup topics ──────────────
+
+    def list_group_subgroups(self, group_id: str | None) -> list[str]:
+        """Return sorted unique positive subgroup numbers found in synced_lessons for group_id."""
+        if not group_id:
+            return []
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT DISTINCT subgroup FROM synced_lessons
+                WHERE group_id = ? AND TRIM(subgroup) != ''
+                """,
+                (str(group_id),),
+            ).fetchall()
+        nums: set[str] = set()
+        for row in rows:
+            extracted = extract_subgroup_number(str(row["subgroup"] or ""))
+            if extracted is not None:
+                nums.add(extracted)
+        return sorted(nums, key=int)
+
+    def set_subject_subgroup(
+        self,
+        chat_id: int,
+        subject_name: str,
+        subgroup: str | None,
+    ) -> None:
+        """Set a per-subject subgroup override ('all', positive number, or None/default to clear)."""
+        display_name = " ".join(subject_name.strip().split())
+        subject_key = normalize_subject(display_name)
+        if not subject_key:
+            raise ValueError("subject_name cannot be empty")
+
+        normalized: str | None
+        if subgroup is None:
+            normalized = None
+        elif isinstance(subgroup, bool):
+            raise ValueError(f"Invalid subgroup value: {subgroup!r}")
+        else:
+            cleaned = str(subgroup).strip().lower()
+            if cleaned in _DEFAULT_SUBGROUP_TOKENS:
+                normalized = None
+            elif cleaned in _ALL_SUBGROUP_TOKENS:
+                normalized = "all"
+            else:
+                normalized = _normalize_subgroup_num(cleaned)
+
+        cid = int(chat_id)
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                if normalized is None:
+                    conn.execute(
+                        "DELETE FROM subject_subgroups WHERE chat_id = ? AND subject_key = ?",
+                        (cid, subject_key),
+                    )
+                else:
+                    self._ensure_chat_row(conn, cid)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO subject_subgroups (chat_id, subject_key, display_name, subgroup)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (cid, subject_key, display_name, normalized),
+                    )
+
+    def get_subject_subgroup(self, chat_id: int, subject_name: str) -> str | None:
+        """Return the per-subject subgroup override ('all' or number), or None."""
+        subject_key = normalize_subject(subject_name)
+        with self._lock:
+            row = self._require_conn().execute(
+                "SELECT subgroup FROM subject_subgroups WHERE chat_id = ? AND subject_key = ?",
+                (int(chat_id), subject_key),
+            ).fetchone()
+            return str(row["subgroup"]) if row is not None else None
+
+    def get_subject_subgroups(self, chat_id: int) -> list[tuple[str, str, str]]:
+        """Return [(subject_key, display_name, subgroup), ...] for chat_id."""
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT subject_key, display_name, subgroup
+                FROM subject_subgroups
+                WHERE chat_id = ?
+                ORDER BY display_name ASC, subject_key ASC
+                """,
+                (int(chat_id),),
+            ).fetchall()
+            return [
+                (str(r["subject_key"]), str(r["display_name"]), str(r["subgroup"]))
+                for r in rows
+            ]
+
+    def set_subgroup_topic(
+        self,
+        chat_id: int,
+        subgroup_num: str,
+        thread_id: int | None,
+    ) -> None:
+        """Bind a forum topic thread_id to a subgroup number, or remove the binding if None."""
+        norm_num = _normalize_subgroup_num(subgroup_num)
+        if thread_id is not None and isinstance(thread_id, bool):
+            raise ValueError("thread_id cannot be bool")
+
+        cid = int(chat_id)
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                if thread_id is None:
+                    conn.execute(
+                        "DELETE FROM subgroup_topics WHERE chat_id = ? AND subgroup_num = ?",
+                        (cid, norm_num),
+                    )
+                else:
+                    self._ensure_chat_row(conn, cid)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO subgroup_topics (chat_id, subgroup_num, thread_id)
+                        VALUES (?, ?, ?)
+                        """,
+                        (cid, norm_num, int(thread_id)),
+                    )
+
+    def get_subgroup_topic(self, chat_id: int, subgroup_num: str) -> int | None:
+        """Return the bound forum topic thread_id for subgroup_num, or None."""
+        try:
+            norm_num = _normalize_subgroup_num(subgroup_num)
+        except ValueError:
+            return None
+        with self._lock:
+            row = self._require_conn().execute(
+                "SELECT thread_id FROM subgroup_topics WHERE chat_id = ? AND subgroup_num = ?",
+                (int(chat_id), norm_num),
+            ).fetchone()
+            return int(row["thread_id"]) if row is not None else None
+
+    def get_subgroup_topics(self, chat_id: int) -> dict[str, int]:
+        """Return {subgroup_num: thread_id} sorted numerically by subgroup number."""
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT subgroup_num, thread_id
+                FROM subgroup_topics
+                WHERE chat_id = ?
+                """,
+                (int(chat_id),),
+            ).fetchall()
+        pairs: list[tuple[str, int]] = []
+        for row in rows:
+            pairs.append((str(row["subgroup_num"]), int(row["thread_id"])))
+        pairs.sort(key=lambda item: int(item[0]) if _DIGITS_RE.fullmatch(item[0]) else 0)
+        return dict(pairs)
+
+    def remove_subgroup_topics_for_thread(self, chat_id: int, thread_id: int) -> int:
+        """Delete all subgroup_topics bindings pointing to thread_id and return deleted count."""
+        if isinstance(thread_id, bool):
+            raise ValueError("thread_id cannot be bool")
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                cur = conn.execute(
+                    "DELETE FROM subgroup_topics WHERE chat_id = ? AND thread_id = ?",
+                    (int(chat_id), int(thread_id)),
+                )
+            return int(cur.rowcount)
+
+    def reset_subgroup_settings(self, chat_id: int) -> None:
+        """Reset subgroup filter, per-subject subgroup overrides, and subgroup topic bindings."""
+        cid = int(chat_id)
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                self._ensure_chat_row(conn, cid)
+                conn.execute(
+                    "UPDATE chats SET subgroup_filter = 'all', updated_at = ? WHERE chat_id = ?",
+                    (_utc_now_iso(), cid),
+                )
+                conn.execute("DELETE FROM subject_subgroups WHERE chat_id = ?", (cid,))
+                conn.execute("DELETE FROM subgroup_topics WHERE chat_id = ?", (cid,))
 
     # ──────────── Skips, sent reminders & cleanup ────────────
 

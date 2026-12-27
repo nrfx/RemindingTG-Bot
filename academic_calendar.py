@@ -145,10 +145,10 @@ async def send_message_safe(
     current_chat_id = chat_id
     current_thread_id = message_thread_id
     migrated = False
-    thread_cleared = False
+    tried_threads: set[int] = set()
     retried_after_wait = False
 
-    for _ in range(4):
+    for _ in range(5):
         kwargs: dict = {
             "chat_id": current_chat_id,
             "text": text,
@@ -201,20 +201,38 @@ async def send_message_safe(
             err_lower = str(exc).lower()
             if (
                 current_thread_id is not None
-                and not thread_cleared
+                and current_thread_id not in tried_threads
                 and ("thread" in err_lower or "topic" in err_lower)
             ):
+                tried_threads.add(current_thread_id)
+                if hasattr(storage, "remove_subgroup_topics_for_thread"):
+                    storage.remove_subgroup_topics_for_thread(
+                        current_chat_id, current_thread_id
+                    )
+                settings = storage.get_chat_settings(current_chat_id)
+                if (
+                    settings.thread_id is not None
+                    and settings.thread_id != current_thread_id
+                    and settings.thread_id not in tried_threads
+                ):
+                    logger.warning(
+                        "Topic/thread %s unavailable in chat %s; falling back to main topic %s: %s",
+                        current_thread_id,
+                        current_chat_id,
+                        settings.thread_id,
+                        exc,
+                    )
+                    current_thread_id = settings.thread_id
+                    continue
                 logger.warning(
                     "Topic/thread %s unavailable in chat %s; clearing if matched and retrying: %s",
                     current_thread_id,
                     current_chat_id,
                     exc,
                 )
-                settings = storage.get_chat_settings(current_chat_id)
                 if settings.thread_id == current_thread_id:
                     storage.update_chat_settings(current_chat_id, thread_id=None)
                 current_thread_id = None
-                thread_cleared = True
                 continue
             logger.error(
                 "BadRequest while sending message to chat %s: %s",

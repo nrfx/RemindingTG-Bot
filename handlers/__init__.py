@@ -14,6 +14,7 @@ from .manual import cmd_add, cmd_import, cmd_remove
 from .pause_skip import cmd_pause, cmd_resume, cmd_skip
 from .permissions import require_admin
 from .settings import PRESET_LEADS, PRESET_TIMEZONES, cmd_settings
+from .subgroups import cmd_subgroup
 from .view import cmd_next, cmd_schedule, cmd_start, cmd_today
 
 
@@ -41,6 +42,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("skip", cmd_skip))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("subgroup", cmd_subgroup))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
@@ -63,6 +65,7 @@ __all__ = [
     "cmd_settings",
     "cmd_skip",
     "cmd_start",
+    "cmd_subgroup",
     "cmd_sync",
     "cmd_today",
     "cmd_ungroup",
