@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from urllib.parse import urlparse
 
+import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import ContextTypes
 
 from academic_calendar import (
@@ -356,22 +358,66 @@ async def dispatch_due_reminders_job(context: ContextTypes.DEFAULT_TYPE) -> None
                             continue
 
                         text, markup = format_reminder_message(lesson, lead_min)
-                        ok, new_chat_id = await send_message_safe(
-                            context.bot,
-                            storage,
-                            current_chat_id,
-                            text,
-                            reply_markup=markup,
-                            message_thread_id=lesson.thread_id,
-                        )
-                        if new_chat_id != current_chat_id:
-                            current_chat_id = new_chat_id
-                        if not ok:
+                        try:
+                            res = await send_message_safe(
+                                context.bot,
+                                storage,
+                                current_chat_id,
+                                text,
+                                reply_markup=markup,
+                                message_thread_id=lesson.thread_id,
+                                return_retryable=True,
+                            )
+                        except (TimedOut, RetryAfter, httpx.HTTPError, TimeoutError, OSError) as exc:
                             logger.warning(
-                                "Reminder delivery failed for chat %s lesson %s lead %s",
+                                "Transient exception sending reminder for chat %s lesson %s lead %s: %s",
                                 current_chat_id,
                                 lesson.occurrence_key,
                                 lead_min,
+                                exc,
                             )
+                            ok, new_chat_id, is_transient = False, current_chat_id, True
+                        except NetworkError as exc:
+                            # BadRequest inherits from NetworkError in PTB; treat BadRequest as permanent.
+                            is_transient = not isinstance(exc, BadRequest)
+                            logger.warning(
+                                "%s error sending reminder for chat %s lesson %s lead %s: %s",
+                                "Transient network" if is_transient else "Permanent BadRequest",
+                                current_chat_id,
+                                lesson.occurrence_key,
+                                lead_min,
+                                exc,
+                            )
+                            ok, new_chat_id = False, current_chat_id
+                        else:
+                            if isinstance(res, tuple) and len(res) == 3:
+                                ok, new_chat_id, is_transient = res
+                            else:
+                                ok, new_chat_id = res
+                                is_transient = False
+
+                        if new_chat_id != current_chat_id:
+                            current_chat_id = new_chat_id
+                        if not ok:
+                            if is_transient:
+                                storage.unmark_reminder_sent(
+                                    current_chat_id,
+                                    lesson.occurrence_key,
+                                    date_iso,
+                                    lead_min,
+                                )
+                                logger.warning(
+                                    "Transient reminder delivery failure for chat %s lesson %s lead %s; unmarked for retry",
+                                    current_chat_id,
+                                    lesson.occurrence_key,
+                                    lead_min,
+                                )
+                            else:
+                                logger.warning(
+                                    "Reminder delivery failed for chat %s lesson %s lead %s",
+                                    current_chat_id,
+                                    lesson.occurrence_key,
+                                    lead_min,
+                                )
         except Exception:
             logger.exception("Error dispatching reminders for chat %s", chat.chat_id)

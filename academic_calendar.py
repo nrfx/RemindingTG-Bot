@@ -8,12 +8,15 @@ from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 from telegram.error import (
     BadRequest,
     ChatMigrated,
     Forbidden,
+    NetworkError,
     RetryAfter,
     TelegramError,
+    TimedOut,
 )
 
 from models import normalize_time_str
@@ -122,11 +125,23 @@ async def send_message_safe(
     reply_markup=None,
     message_thread_id: int | None = None,
     parse_mode: str = "HTML",
-) -> tuple[bool, int]:
+    *,
+    return_retryable: bool = False,
+) -> tuple[bool, int] | tuple[bool, int, bool]:
     """Send a Telegram message with bounded retries for migration, missing topics, and rate limits.
 
-    Returns (success, effective_chat_id).
+    Returns (success, effective_chat_id), or (success, effective_chat_id, is_transient)
+    when ``return_retryable=True``.
     """
+    def _result(
+        ok: bool,
+        effective_chat_id: int,
+        is_transient: bool = False,
+    ) -> tuple[bool, int] | tuple[bool, int, bool]:
+        if return_retryable:
+            return ok, effective_chat_id, is_transient
+        return ok, effective_chat_id
+
     current_chat_id = chat_id
     current_thread_id = message_thread_id
     migrated = False
@@ -146,7 +161,7 @@ async def send_message_safe(
 
         try:
             await bot.send_message(**kwargs)
-            return True, current_chat_id
+            return _result(True, current_chat_id, False)
         except ChatMigrated as exc:
             new_chat_id = getattr(exc, "new_chat_id", None)
             if new_chat_id is None:
@@ -157,14 +172,14 @@ async def send_message_safe(
                     current_chat_id,
                     exc,
                 )
-                return False, current_chat_id
+                return _result(False, current_chat_id, False)
             if migrated or new_chat_id == current_chat_id:
                 logger.error(
                     "Repeated or self-referencing migration from chat %s to %s",
                     current_chat_id,
                     new_chat_id,
                 )
-                return False, current_chat_id
+                return _result(False, current_chat_id, False)
             logger.warning(
                 "Chat %s migrated to %s; migrating stored data and retrying",
                 current_chat_id,
@@ -180,8 +195,9 @@ async def send_message_safe(
                 exc,
             )
             storage.deactivate_chat(current_chat_id)
-            return False, current_chat_id
+            return _result(False, current_chat_id, False)
         except BadRequest as exc:
+            # Must be caught before NetworkError (BadRequest inherits from NetworkError in PTB).
             err_lower = str(exc).lower()
             if (
                 current_thread_id is not None
@@ -205,7 +221,7 @@ async def send_message_safe(
                 current_chat_id,
                 exc,
             )
-            return False, current_chat_id
+            return _result(False, current_chat_id, False)
         except RetryAfter as exc:
             if retried_after_wait:
                 logger.error(
@@ -213,7 +229,7 @@ async def send_message_safe(
                     current_chat_id,
                     exc,
                 )
-                return False, current_chat_id
+                return _result(False, current_chat_id, True)
             raw_delay = exc.retry_after
             delay = (
                 raw_delay.total_seconds()
@@ -228,12 +244,35 @@ async def send_message_safe(
             )
             await asyncio.sleep(bounded_delay)
             retried_after_wait = True
+        except TimedOut as exc:
+            logger.warning(
+                "Timed out while sending message to chat %s: %s",
+                current_chat_id,
+                exc,
+            )
+            return _result(False, current_chat_id, True)
+        except NetworkError as exc:
+            is_transient = not isinstance(exc, BadRequest)
+            log_fn = logger.warning if is_transient else logger.error
+            log_fn(
+                "NetworkError while sending message to chat %s: %s",
+                current_chat_id,
+                exc,
+            )
+            return _result(False, current_chat_id, is_transient)
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            logger.warning(
+                "Transient transport error while sending message to chat %s: %s",
+                current_chat_id,
+                exc,
+            )
+            return _result(False, current_chat_id, True)
         except TelegramError as exc:
             logger.error(
                 "TelegramError while sending message to chat %s: %s",
                 current_chat_id,
                 exc,
             )
-            return False, current_chat_id
+            return _result(False, current_chat_id, False)
 
-    return False, current_chat_id
+    return _result(False, current_chat_id, False)

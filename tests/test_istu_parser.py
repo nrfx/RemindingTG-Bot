@@ -40,6 +40,7 @@ def _wrap_week_html(
     <body>
       <nav><a href="/raspisanie/">Институты</a></nav>
       <div class="schedule-info-block">
+        <div class="info-block-header">Группа АСУб-26-1</div>
         <span class="info-label">Показана неделя:</span>
         <span class="info-value">{shown_parity_label}</span>
       </div>
@@ -419,19 +420,7 @@ def test_filters_empty_unactive_and_moved_cards() -> None:
 
 
 def test_empty_vacation_week_returns_empty_lessons_with_fallback_monday() -> None:
-    html = """
-    <!DOCTYPE html>
-    <html>
-      <head><title>Расписание занятий — ИРНИТУ</title></head>
-      <body>
-        <nav><a href="/raspisanie/">Расписание</a></nav>
-        <div class="schedule-info-block">
-          <span>Показана неделя:</span> <span>нечетная</span>
-        </div>
-        <div class="sch-list-empty">Занятий на выбранную неделю нет.</div>
-      </body>
-    </html>
-    """
+    html = _load_fixture("istu_week_vacation.html")
     sched = IstuScheduleParser.parse_week_schedule_html(
         html,
         group_id="478021",
@@ -481,7 +470,7 @@ async def test_parse_week_schedule_uses_path_date_without_query_param() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         requested_urls.append(str(request.url))
-        return httpx.Response(200, text=_wrap_week_html("16.11.2026", ""))
+        return httpx.Response(200, text=_load_fixture("istu_week_vacation.html"))
 
     async with IstuScheduleParser(transport=httpx.MockTransport(handler)) as parser:
         await parser.parse_week_schedule("478021", target_date=date(2026, 11, 16))
@@ -591,3 +580,215 @@ async def test_block_and_challenge_pages_raise_parser_error_without_retry(
             await parser.parse_institutes()
 
     assert attempts == 1
+
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def _load_fixture(name: str) -> str:
+    return (FIXTURES_DIR / name).read_text(encoding="utf-8")
+
+
+def test_parse_real_fixture_populated_week() -> None:
+    html = _load_fixture("istu_week_populated.html")
+    sched = IstuScheduleParser.parse_week_schedule_html(
+        html, group_id="478021", fallback_monday=date(2026, 11, 16)
+    )
+    assert sched.group_id == "478021"
+    assert sched.week_monday == "2026-11-16"
+    assert sched.shown_week_parity == "even"
+    assert len(sched.lessons) == 17
+    assert sched.lessons[0].lesson_date == "2026-11-16"
+    assert sched.lessons[0].card_id == "sh13460741"
+    assert sched.lessons[0].subject == "Информатика"
+
+    all_sched = IstuScheduleParser.parse_week_schedule_html(
+        html,
+        group_id="478021",
+        fallback_monday=date(2026, 11, 16),
+        include_inactive=True,
+    )
+    assert len(all_sched.lessons) == 28
+
+
+def test_parse_real_fixture_vacation_week() -> None:
+    html = _load_fixture("istu_week_vacation.html")
+    sched = IstuScheduleParser.parse_week_schedule_html(
+        html, group_id="478021", fallback_monday=date(2027, 1, 4)
+    )
+    assert sched.group_id == "478021"
+    assert sched.week_monday == "2027-01-04"
+    assert sched.shown_week_parity == "odd"
+    assert sched.lessons == []
+
+
+def test_parse_invalid_structure_and_fixtures_raise_parser_error() -> None:
+    broken_cards_html = _load_fixture("istu_week_populated.html").replace(
+        "schcls-item-name", "schcls-renamed-name"
+    )
+    cases = [
+        ("invalid_group_fixture", _load_fixture("istu_invalid_group.html")),
+        ("maintenance_200_fixture", _load_fixture("istu_maintenance_200.html")),
+        (
+            "header_without_days_or_empty_marker",
+            """
+            <html><body>
+              <h1>Группа АСУб-26-1</h1>
+              <main class="page-content">
+                <div class="schedule-info-block">
+                  <div class="info-block-header">Группа АСУб-26-1</div>
+                </div>
+                <p>Что-то пошло не так</p>
+              </main>
+            </body></html>
+            """,
+        ),
+        (
+            "week_container_without_days",
+            """
+            <html><body>
+              <div class="schedule-info-block">
+                <div class="info-block-header">Группа АСУб-26-1</div>
+              </div>
+              <div class="sch-list-week"><div class="broken-day"></div></div>
+            </body></html>
+            """,
+        ),
+        (
+            "days_with_invalid_dates",
+            """
+            <html><body>
+              <div class="schedule-info-block">
+                <div class="info-block-header">Группа АСУб-26-1</div>
+              </div>
+              <div class="sch-list-day" data-params="{'date':'bad-date'}">
+                <h2 class="sch-list-day-header">Без даты</h2>
+              </div>
+            </body></html>
+            """,
+        ),
+        (
+            "days_without_valid_slots",
+            """
+            <html><body>
+              <div class="schedule-info-block">
+                <div class="info-block-header">Группа АСУб-26-1</div>
+              </div>
+              <div class="sch-list-day" data-params="{'date':'16.11.2026'}">
+                <h2 class="sch-list-day-header" id="date-16.11.2026">Пн, 16.11.2026</h2>
+              </div>
+            </body></html>
+            """,
+        ),
+        (
+            "slots_without_cards",
+            """
+            <html><body>
+              <div class="schedule-info-block">
+                <div class="info-block-header">Группа АСУб-26-1</div>
+              </div>
+              <div class="sch-list-day" data-params="{'date':'16.11.2026'}">
+                <div class="sch-list-item" data-params="{'time':'8:15'}">
+                  <div class="sch-list-item-time-inner">8:15</div>
+                </div>
+              </div>
+            </body></html>
+            """,
+        ),
+        ("broken_card_selectors", broken_cards_html),
+        (
+            "group_h1_without_schedule_info_block",
+            """
+            <html><body>
+              <h1>Группа АСУб-26-1</h1>
+              <main class="page-content">
+                <p>Не обнаружено занятий с заданными характеристиками</p>
+              </main>
+            </body></html>
+            """,
+        ),
+        (
+            "info_block_without_group_header_even_with_cards",
+            """
+            <html><body>
+              <h1>Расписание занятий</h1>
+              <div class="schedule-info-block">
+                <div class="info-block-header">Время действия расписания</div>
+              </div>
+              <div class="sch-list-day" data-params="{'date':'16.11.2026'}">
+                <div class="sch-list-item" data-params="{'time':'8:15'}">
+                  <div class="sch-list-item-time-inner">8:15</div>
+                  <div class="sch-list-item-week week-all">
+                    <div class="schcls-item" id="c1">
+                      <div class="schcls-item-name">Физика</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </body></html>
+            """,
+        ),
+    ]
+
+    for label, html in cases:
+        with pytest.raises(ParserError, match="."):
+            IstuScheduleParser.parse_week_schedule_html(
+                html, group_id="478021", fallback_monday=date(2026, 11, 16)
+            )
+
+
+def test_week_with_only_empty_or_inactive_cards_returns_empty_lessons() -> None:
+    html = """
+    <html><body>
+      <div class="schedule-info-block">
+        <div class="info-block-header">Группа АСУб-26-1</div>
+      </div>
+      <div class="sch-list-day" data-params="{'date':'16.11.2026'}">
+        <div class="sch-list-item" data-params="{'time':'8:15'}">
+          <div class="sch-list-item-time-inner">8:15</div>
+          <div class="sch-list-item-classes">
+            <div class="sch-list-item-week week-all">
+              <div class="schcls-item schcls-empty">свободно</div>
+              <div class="schcls-item card-unactive">
+                <div class="schcls-item-name">Отменено</div>
+              </div>
+              <div class="schcls-item">
+                <div class="schcls-item-name">Перенесено</div>
+                <a class="schcls-link-movefrom" href="#moved">откуда</a>
+              </div>
+            </div>
+            <div class="sch-list-item-week week-even">
+              <div class="schcls-item" id="only_odd">
+                <div class="schcls-item-name">Нечётная пара</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    sched = IstuScheduleParser.parse_week_schedule_html(
+        html, group_id="478021", include_inactive=False
+    )
+    assert sched.week_monday == "2026-11-16"
+    assert sched.lessons == []
+
+
+def test_group_header_accepted_from_h1_when_info_block_present() -> None:
+    html = """
+    <html><body>
+      <h1>  Группа   АСУб-26-1 </h1>
+      <main class="page-content">
+        <div class="schedule-info-block">
+          <div class="info-block-header">Время действия расписания</div>
+        </div>
+        <p>Не обнаружено занятий с заданными характеристиками</p>
+      </main>
+    </body></html>
+    """
+    sched = IstuScheduleParser.parse_week_schedule_html(
+        html, group_id="478021", fallback_monday=date(2027, 1, 4)
+    )
+    assert sched.lessons == []
+    assert sched.week_monday == "2027-01-04"
+

@@ -1430,6 +1430,27 @@ class ScheduleStorage:
                 )
             return cur.rowcount > 0
 
+    def unmark_reminder_sent(
+        self,
+        chat_id: int,
+        occurrence_key: str,
+        remind_date: str,
+        lead_minutes: int,
+    ) -> bool:
+        """Delete a sent_reminders row so a transient delivery failure can be retried."""
+        date_str = _validate_iso_date(remind_date)
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                cur = conn.execute(
+                    """
+                    DELETE FROM sent_reminders
+                    WHERE chat_id = ? AND occurrence_key = ? AND remind_date = ? AND lead_minutes = ?
+                    """,
+                    (int(chat_id), str(occurrence_key), date_str, int(lead_minutes)),
+                )
+            return cur.rowcount > 0
+
     def cleanup_old_records(self, before_date: str) -> None:
         """Delete delivery logs, skips, and superseded synced weeks strictly before before_date."""
         cutoff_str = _validate_iso_date(before_date)

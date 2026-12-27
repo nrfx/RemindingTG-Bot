@@ -58,6 +58,7 @@ _CHALLENGE_TITLE_MARKERS: tuple[str, ...] = (
     "attention required",
     "captcha",
 )
+_EMPTY_WEEK_MARKER = "не обнаружено занятий с заданными характеристиками"
 
 
 class ParserError(Exception):
@@ -422,6 +423,24 @@ def _parse_group_link(link: Tag, *, course: int, institute_id: str) -> StudyGrou
     )
 
 
+def _has_group_schedule_header(soup: BeautifulSoup) -> bool:
+    """Return True if the page contains .schedule-info-block and a 'Группа ...' header."""
+    info_blocks = soup.select(".schedule-info-block")
+    if not info_blocks:
+        return False
+
+    for block in info_blocks:
+        for hdr in block.select(".info-block-header"):
+            if _collapse_ws(hdr.get_text(" ", strip=True)).lower().startswith("группа "):
+                return True
+
+    for h1 in soup.select("h1"):
+        if _collapse_ws(h1.get_text(" ", strip=True)).lower().startswith("группа "):
+            return True
+
+    return False
+
+
 class IstuScheduleParser:
     """Async HTTP client and HTML parser for ``https://www.istu.edu/raspisanie/``."""
 
@@ -629,11 +648,50 @@ class IstuScheduleParser:
         soup = BeautifulSoup(html, "html.parser")
         _check_challenge_html(html, soup=soup)
 
+        # Rule A: reject maintenance pages, non-group pages, broken layout, and invalid group IDs.
+        if not _has_group_schedule_header(soup):
+            raise ParserError("Missing IRNITU group schedule header structure")
+
         shown_week_parity = _extract_shown_week_parity(soup)
+        day_els = soup.select(".sch-list-day")
+        week_containers = soup.select(".sch-list-week")
+
+        # Rule B: distinguish genuine empty/vacation week from broken or missing schedule markup.
+        if not day_els and not week_containers:
+            content_root = soup.select_one("main.page-content") or soup.body or soup
+            normalized_text = _collapse_ws(content_root.get_text(" ", strip=True)).lower()
+            if _EMPTY_WEEK_MARKER not in normalized_text:
+                raise ParserError(
+                    "Page has neither schedule days nor the empty-week marker"
+                )
+            week_monday_date = (
+                fallback_monday - timedelta(days=fallback_monday.weekday())
+                if fallback_monday is not None
+                else None
+            )
+            if not shown_week_parity and week_monday_date is not None:
+                shown_week_parity = (
+                    "even" if _is_even_academic_week(week_monday_date) else "odd"
+                )
+            return WeekSchedule(
+                group_id=group_id,
+                week_monday=week_monday_date.isoformat() if week_monday_date else "",
+                shown_week_parity=shown_week_parity,
+                lessons=[],
+            )
+
+        if week_containers and not day_els:
+            raise ParserError(
+                "Schedule week container found without any day containers"
+            )
+
         lessons: list[ParsedLesson] = []
         parsed_dates: list[date] = []
+        total_valid_slots = 0
+        total_raw_cards = 0
+        candidate_cards = 0
 
-        for day_el in soup.select(".sch-list-day"):
+        for day_el in day_els:
             lesson_date = _extract_day_date(day_el)
             if lesson_date is None:
                 continue
@@ -648,6 +706,7 @@ class IstuScheduleParser:
                         lesson_date.isoformat(),
                     )
                     continue
+                total_valid_slots += 1
 
                 seen_cards: set[int] = set()
                 week_blocks = slot_el.select(".sch-list-item-week")
@@ -668,8 +727,11 @@ class IstuScheduleParser:
 
                     for card in week_el.select(".schcls-item"):
                         seen_cards.add(id(card))
+                        total_raw_cards += 1
                         if not include_inactive and not is_active:
                             continue
+                        if not _should_skip_card(card):
+                            candidate_cards += 1
                         lesson = _parse_lesson_card(
                             card,
                             group_id=group_id,
@@ -688,6 +750,9 @@ class IstuScheduleParser:
                         if id(card) in seen_cards:
                             continue
                         seen_cards.add(id(card))
+                        total_raw_cards += 1
+                        if not _should_skip_card(card):
+                            candidate_cards += 1
                         lesson = _parse_lesson_card(
                             card,
                             group_id=group_id,
@@ -699,21 +764,28 @@ class IstuScheduleParser:
                         if lesson is not None:
                             lessons.append(lesson)
 
-        week_monday_date: date | None = None
-        if parsed_dates:
-            earliest = min(parsed_dates)
-            week_monday_date = earliest - timedelta(days=earliest.weekday())
-        elif fallback_monday is not None:
-            week_monday_date = fallback_monday - timedelta(days=fallback_monday.weekday())
+        if not parsed_dates:
+            raise ParserError("Schedule day containers found without any valid dates")
+        if total_valid_slots == 0:
+            raise ParserError("Schedule days found without any valid time slots")
+        if total_raw_cards == 0:
+            raise ParserError("Schedule slots found without any lesson cards")
+        if candidate_cards > 0 and not lessons:
+            raise ParserError(
+                f"Found {candidate_cards} active schedule card(s) but could not parse any lesson"
+            )
 
-        if not shown_week_parity and week_monday_date is not None:
+        earliest = min(parsed_dates)
+        week_monday_date = earliest - timedelta(days=earliest.weekday())
+
+        if not shown_week_parity:
             shown_week_parity = (
                 "even" if _is_even_academic_week(week_monday_date) else "odd"
             )
 
         return WeekSchedule(
             group_id=group_id,
-            week_monday=week_monday_date.isoformat() if week_monday_date else "",
+            week_monday=week_monday_date.isoformat(),
             shown_week_parity=shown_week_parity,
             lessons=lessons,
         )

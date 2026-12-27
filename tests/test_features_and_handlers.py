@@ -918,3 +918,296 @@ def test_post_init_register_handlers_and_no_admin_checks() -> None:
         assert not cmd.command.startswith("/")
         assert cmd.command == cmd.command.lower()
         assert len(cmd.description) > 0
+
+
+# ──────────────────── Stage 1 regression TDD tests ────────────────────
+
+
+def test_sync_preserves_cache_on_maintenance_and_broken_cards_and_saves_vacation(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from istu_parser import IstuScheduleParser
+
+    fixtures_dir = REPO_ROOT / "tests" / "fixtures"
+    populated_html = (fixtures_dir / "istu_week_populated.html").read_text(encoding="utf-8")
+    vacation_html = (fixtures_dir / "istu_week_vacation.html").read_text(encoding="utf-8")
+    invalid_html = (fixtures_dir / "istu_invalid_group.html").read_text(encoding="utf-8")
+    maintenance_html = (fixtures_dir / "istu_maintenance_200.html").read_text(encoding="utf-8")
+    broken_cards_html = populated_html.replace("schcls-item-name", "schcls-renamed-name")
+
+    storage = _make_storage(tmp_path)
+    storage.update_chat_settings(-5001, group_id="478021", group_name="АСУб-26-1")
+
+    # Seed valid week 2026-11-16 (17 active lessons).
+    ws_seed = IstuScheduleParser.parse_week_schedule_html(
+        populated_html, group_id="478021", fallback_monday=date(2026, 11, 16)
+    )
+    storage.save_synced_week(ws_seed)
+    assert storage.is_week_synced("478021", "2026-11-16")[:2] == (True, 17)
+
+    async def run_scenario() -> None:
+        for bad_body in (maintenance_html, broken_cards_html, invalid_html):
+            transport = httpx.MockTransport(
+                lambda req, body=bad_body: httpx.Response(200, text=body)
+            )
+            async with IstuScheduleParser(transport=transport) as parser:
+                with (
+                    patch.object(scheduler_service.asyncio, "sleep", AsyncMock()),
+                    pytest.raises(ParserError),
+                ):
+                    await scheduler_service.sync_group_schedule(
+                        parser, storage, "478021", date(2026, 11, 16)
+                    )
+            assert storage.is_week_synced("478021", "2026-11-16")[:2] == (True, 17)
+            assert len(storage.get_synced_lessons_for_week("478021", "2026-11-16")) == 17
+
+        # sync_all_linked_groups_job isolates ParserError and leaves cache untouched.
+        transport_maint = httpx.MockTransport(
+            lambda req: httpx.Response(200, text=maintenance_html)
+        )
+        async with IstuScheduleParser(transport=transport_maint) as parser:
+            ctx = _make_context(storage, parser=parser)
+
+            class FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    dt = datetime(2026, 11, 16, 12, 0, 0, tzinfo=TZ_IRK)
+                    return dt.astimezone(tz) if tz else dt.replace(tzinfo=None)
+
+            with (
+                patch.object(scheduler_service, "datetime", FixedDT),
+                patch.object(scheduler_service.asyncio, "sleep", AsyncMock()),
+            ):
+                await scheduler_service.sync_all_linked_groups_job(ctx)
+
+        assert storage.is_week_synced("478021", "2026-11-16")[:2] == (True, 17)
+        assert len(storage.get_synced_lessons_for_week("478021", "2026-11-16")) == 17
+
+        # Real vacation week IS saved as empty (0 lessons).
+        transport_vac = httpx.MockTransport(
+            lambda req: httpx.Response(200, text=vacation_html)
+        )
+        async with IstuScheduleParser(transport=transport_vac) as parser:
+            with patch.object(scheduler_service.asyncio, "sleep", AsyncMock()):
+                cur_c, next_c = await scheduler_service.sync_group_schedule(
+                    parser, storage, "478021", date(2027, 1, 4)
+                )
+        assert (cur_c, next_c) == (0, 0)
+        assert storage.is_week_synced("478021", "2027-01-04")[:2] == (True, 0)
+        assert storage.get_synced_lessons_for_week("478021", "2027-01-04") == []
+
+    asyncio.run(run_scenario())
+    storage.close()
+
+
+def test_dispatch_due_reminders_retries_transient_errors_and_not_permanent(
+    tmp_path: Path,
+) -> None:
+    from telegram.error import ChatMigrated, Forbidden, NetworkError, RetryAfter, TimedOut
+
+    storage = _make_storage(tmp_path)
+    chat_transient = -6001
+    chat_permanent = -6002
+    chat_badreq = -6003
+    chat_exc = -6004
+    chat_mig = -6005
+    chat_mig_new = -1006005
+    group_id = "grp_retry"
+
+    for cid in (chat_transient, chat_permanent, chat_badreq, chat_exc, chat_mig):
+        storage.update_chat_settings(
+            cid,
+            group_id=group_id,
+            group_name="RETRY-1",
+            notify_mode="all",
+            reminder_minutes=[15],
+            timezone="Asia/Irkutsk",
+        )
+    storage.save_synced_week(
+        WeekSchedule(
+            group_id=group_id,
+            week_monday=MON_EVEN.isoformat(),
+            shown_week_parity="even",
+            lessons=[_make_parsed_lesson("r1", group_id, MON_EVEN, "10:00", "Сети")],
+        )
+    )
+
+    class FixedDT(datetime):
+        current = datetime(2026, 9, 7, 9, 45, 5, tzinfo=TZ_IRK)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    attempts: dict[int, int] = {}
+
+    async def fake_send_message(**kwargs):
+        cid = kwargs["chat_id"]
+        attempts[cid] = attempts.get(cid, 0) + 1
+        n = attempts[cid]
+        if cid == chat_transient:
+            if n == 1:
+                raise TimedOut("timeout")
+            if n == 2:
+                raise NetworkError("connection dropped")
+            if n == 3:
+                raise RetryAfter(1)
+            if n == 4:
+                raise RetryAfter(1)
+            return None
+        if cid == chat_permanent:
+            raise Forbidden("blocked")
+        if cid == chat_badreq:
+            raise BadRequest("Can't parse entities")
+        if cid == chat_mig:
+            raise ChatMigrated(chat_mig_new)
+        if cid == chat_mig_new:
+            if n == 1:
+                raise NetworkError("dropped after migrate")
+            return None
+        return None
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=fake_send_message))
+    ctx = _make_context(storage, bot=bot)
+
+    with (
+        patch.object(scheduler_service, "datetime", FixedDT),
+        patch("academic_calendar.asyncio.sleep", AsyncMock()),
+    ):
+        # Tick 1:
+        # - chat_transient: TimedOut -> unmarked
+        # - chat_permanent: Forbidden -> stays marked & deactivated
+        # - chat_badreq: BadRequest (subclass of NetworkError) -> stays marked
+        # - chat_mig: migrates to chat_mig_new, then NetworkError -> unmarked under chat_mig_new
+        # - chat_exc: succeeds via real bot on tick 1
+        asyncio.run(scheduler_service.dispatch_due_reminders_job(ctx))
+
+        assert attempts[chat_transient] == 1
+        assert attempts[chat_permanent] == 1
+        assert attempts[chat_badreq] == 1
+        assert attempts[chat_mig] == 1
+        assert attempts[chat_mig_new] == 1
+        assert storage.get_chat_settings(chat_permanent).is_active is False
+
+        # Tick 2 (still inside 120s window):
+        # - chat_transient: NetworkError -> unmarked
+        # - chat_badreq: NOT retried!
+        # - chat_mig_new: retried and SUCCEEDS!
+        FixedDT.current = datetime(2026, 9, 7, 9, 45, 35, tzinfo=TZ_IRK)
+        asyncio.run(scheduler_service.dispatch_due_reminders_job(ctx))
+
+        assert attempts[chat_transient] == 2
+        assert attempts[chat_badreq] == 1
+        assert attempts[chat_mig_new] == 2
+
+        # Tick 3 (still inside 120s window):
+        # - chat_transient: repeated RetryAfter (calls 3 & 4) -> unmarked
+        # - chat_mig_new: already succeeded -> deduplicated (still 2)
+        FixedDT.current = datetime(2026, 9, 7, 9, 46, 5, tzinfo=TZ_IRK)
+        asyncio.run(scheduler_service.dispatch_due_reminders_job(ctx))
+
+        assert attempts[chat_transient] == 4
+        assert attempts[chat_mig_new] == 2
+
+        # Tick 4 (still inside 120s window):
+        # - chat_transient: call 5 SUCCEEDS!
+        FixedDT.current = datetime(2026, 9, 7, 9, 46, 35, tzinfo=TZ_IRK)
+        asyncio.run(scheduler_service.dispatch_due_reminders_job(ctx))
+
+        assert attempts[chat_transient] == 5
+
+        # Tick 5: deduplicated after success.
+        FixedDT.current = datetime(2026, 9, 7, 9, 46, 55, tzinfo=TZ_IRK)
+        asyncio.run(scheduler_service.dispatch_due_reminders_job(ctx))
+        assert attempts[chat_transient] == 5
+
+    # Unexpected exceptions raised directly by send_message_safe + concurrent dedup.
+    chat_direct = -6006
+    direct_storage = _make_storage(tmp_path / "direct")
+    direct_storage.update_chat_settings(
+        chat_direct,
+        group_id=group_id,
+        group_name="RETRY-1",
+        notify_mode="all",
+        reminder_minutes=[15],
+        timezone="Asia/Irkutsk",
+    )
+    direct_storage.save_synced_week(
+        WeekSchedule(
+            group_id=group_id,
+            week_monday=MON_EVEN.isoformat(),
+            shown_week_parity="even",
+            lessons=[_make_parsed_lesson("d1", group_id, MON_EVEN, "10:00", "Сети")],
+        )
+    )
+    direct_ctx = _make_context(direct_storage)
+    direct_mock = AsyncMock(
+        side_effect=[
+            TimedOut("t"),
+            NetworkError("n"),
+            RetryAfter(1),
+            TimeoutError("to"),
+            OSError("os"),
+            BadRequest("bad"),
+        ]
+    )
+    with (
+        patch.object(scheduler_service, "datetime", FixedDT),
+        patch.object(scheduler_service, "send_message_safe", direct_mock),
+    ):
+        for _ in range(7):
+            asyncio.run(scheduler_service.dispatch_due_reminders_job(direct_ctx))
+        # First 5 are transient -> unmarked; 6th is BadRequest -> stays marked; 7th skipped!
+        assert direct_mock.await_count == 6
+
+    # Concurrent duplicate protection while send_message_safe is awaiting.
+    conc_storage = _make_storage(tmp_path / "conc")
+    conc_chat = -6007
+    conc_storage.update_chat_settings(
+        conc_chat,
+        group_id=group_id,
+        group_name="RETRY-1",
+        notify_mode="all",
+        reminder_minutes=[15],
+        timezone="Asia/Irkutsk",
+    )
+    conc_storage.save_synced_week(
+        WeekSchedule(
+            group_id=group_id,
+            week_monday=MON_EVEN.isoformat(),
+            shown_week_parity="even",
+            lessons=[_make_parsed_lesson("c1", group_id, MON_EVEN, "10:00", "Сети")],
+        )
+    )
+    conc_ctx = _make_context(conc_storage)
+
+    async def test_concurrent() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def slow_send(bot, st, cid, *a, **kw):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return True, cid, False
+
+        with (
+            patch.object(scheduler_service, "datetime", FixedDT),
+            patch.object(scheduler_service, "send_message_safe", slow_send),
+        ):
+            t1 = asyncio.create_task(scheduler_service.dispatch_due_reminders_job(conc_ctx))
+            await started.wait()
+            await scheduler_service.dispatch_due_reminders_job(conc_ctx)
+            release.set()
+            await t1
+        assert calls == 1
+
+    asyncio.run(test_concurrent())
+
+    storage.close()
+    direct_storage.close()
+    conc_storage.close()
+

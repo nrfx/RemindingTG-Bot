@@ -635,3 +635,133 @@ def test_cleanup_preserves_latest_template_weeks_and_expires_stale_cache(
             conn.execute("UPDATE groups_cache SET cached_at = ?", (old_ts,))
     assert storage.get_institutes_cache(max_age_hours=168) == []
     assert storage.get_groups_cache("i1", max_age_hours=72) == []
+
+
+def test_unmark_reminder_sent(storage: ScheduleStorage) -> None:
+    assert storage.mark_reminder_sent(101, "s:c1", "2026-11-16", 15) is True
+    assert storage.mark_reminder_sent(101, "s:c1", "2026-11-16", 0) is True
+    assert storage.mark_reminder_sent(101, "s:c1", "2026-11-16", 15) is False
+
+    assert storage.unmark_reminder_sent(101, "s:c1", "2026-11-16", 15) is True
+    assert storage.unmark_reminder_sent(101, "s:c1", "2026-11-16", 15) is False
+
+    # Re-marking works for the unmarked lead_minutes, while other entry stays deduplicated.
+    assert storage.mark_reminder_sent(101, "s:c1", "2026-11-16", 15) is True
+    assert storage.mark_reminder_sent(101, "s:c1", "2026-11-16", 0) is False
+
+
+def test_send_message_safe_return_retryable_classification(
+    storage: ScheduleStorage,
+) -> None:
+    import httpx
+    from telegram.error import (
+        Conflict,
+        EndPointNotFound,
+        InvalidToken,
+        NetworkError,
+        PassportDecryptionError,
+        TimedOut,
+    )
+
+    # Success returns (True, chat_id, False).
+    bot_ok = SimpleNamespace(send_message=AsyncMock(return_value=None))
+    assert asyncio.run(
+        send_message_safe(bot_ok, storage, 10, "ok", return_retryable=True)
+    ) == (True, 10, False)
+
+    # Default return_retryable=False keeps 2-tuple even for transient errors.
+    bot_net_compat = SimpleNamespace(
+        send_message=AsyncMock(side_effect=NetworkError("conn reset"))
+    )
+    assert asyncio.run(send_message_safe(bot_net_compat, storage, 10, "x")) == (
+        False,
+        10,
+    )
+
+    # Transient errors -> is_transient=True.
+    transient_excs = [
+        TimedOut("timeout"),
+        NetworkError("connection reset"),
+        httpx.ConnectError("connect failed"),
+        TimeoutError("socket timeout"),
+        OSError("network unreachable"),
+    ]
+    for exc in transient_excs:
+        bot_t = SimpleNamespace(send_message=AsyncMock(side_effect=exc))
+        assert asyncio.run(
+            send_message_safe(bot_t, storage, 11, "msg", return_retryable=True)
+        ) == (False, 11, True), f"Expected transient=True for {exc!r}"
+
+    # Repeated RetryAfter after bounded sleep -> transient.
+    bot_flood = SimpleNamespace(
+        send_message=AsyncMock(side_effect=[RetryAfter(1), RetryAfter(1)])
+    )
+    with patch("academic_calendar.asyncio.sleep", AsyncMock()):
+        assert asyncio.run(
+            send_message_safe(bot_flood, storage, 12, "msg", return_retryable=True)
+        ) == (False, 12, True)
+
+    # Permanent errors -> is_transient=False (BadRequest MUST NOT be treated as NetworkError).
+    permanent_excs = [
+        BadRequest("Can't parse entities"),
+        InvalidToken("bad token"),
+        Conflict("conflict"),
+        EndPointNotFound("not found"),
+        PassportDecryptionError("bad passport"),
+        TelegramError("other telegram error"),
+    ]
+    for exc in permanent_excs:
+        bot_p = SimpleNamespace(send_message=AsyncMock(side_effect=exc))
+        assert asyncio.run(
+            send_message_safe(bot_p, storage, 13, "msg", return_retryable=True)
+        ) == (False, 13, False), f"Expected transient=False for {exc!r}"
+
+    # Forbidden is permanent and deactivates chat.
+    storage.update_chat_settings(14, group_id="g1")
+    bot_forb = SimpleNamespace(
+        send_message=AsyncMock(side_effect=Forbidden("blocked"))
+    )
+    assert asyncio.run(
+        send_message_safe(bot_forb, storage, 14, "msg", return_retryable=True)
+    ) == (False, 14, False)
+    assert storage.get_chat_settings(14).is_active is False
+
+    # ChatMigrated with repeated migration is permanent.
+    bot_mig_rep = SimpleNamespace(
+        send_message=AsyncMock(side_effect=[ChatMigrated(-100701), ChatMigrated(-100702)])
+    )
+    assert asyncio.run(
+        send_message_safe(bot_mig_rep, storage, -700, "msg", return_retryable=True)
+    ) == (False, -100701, False)
+
+    # ChatMigrated followed by NetworkError returns new chat id and transient=True.
+    storage.update_chat_settings(-800, group_id="g1")
+    bot_mig_net = SimpleNamespace(
+        send_message=AsyncMock(
+            side_effect=[ChatMigrated(-100801), NetworkError("dropped")]
+        )
+    )
+    assert asyncio.run(
+        send_message_safe(bot_mig_net, storage, -800, "msg", return_retryable=True)
+    ) == (False, -100801, True)
+    assert storage.get_chat_settings(-100801).group_id == "g1"
+
+    # BadRequest topic error followed by TimedOut clears topic and returns transient=True.
+    storage.update_chat_settings(-900, thread_id=321)
+    bot_topic_timeout = SimpleNamespace(
+        send_message=AsyncMock(
+            side_effect=[BadRequest("Message thread not found"), TimedOut("slow")]
+        )
+    )
+    assert asyncio.run(
+        send_message_safe(
+            bot_topic_timeout,
+            storage,
+            -900,
+            "msg",
+            message_thread_id=321,
+            return_retryable=True,
+        )
+    ) == (False, -900, True)
+    assert storage.get_chat_settings(-900).thread_id is None
+
