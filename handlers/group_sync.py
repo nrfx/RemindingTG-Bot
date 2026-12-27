@@ -22,6 +22,7 @@ from .common import (
     _today_local,
     _truncate,
 )
+from .permissions import require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +203,8 @@ async def _bind_and_sync_group(
 async def cmd_setgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
         return
+    if not await require_admin(update, context):
+        return
     storage = _get_storage(context)
     parser = _get_parser(context)
     chat_id = update.effective_chat.id
@@ -276,6 +279,8 @@ async def cmd_setgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
         return
+    if not await require_admin(update, context):
+        return
     storage = _get_storage(context)
     parser = _get_parser(context)
     chat_id = update.effective_chat.id
@@ -321,6 +326,8 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_ungroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
+        return
+    if not await require_admin(update, context):
         return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id

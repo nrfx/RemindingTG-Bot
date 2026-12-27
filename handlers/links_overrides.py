@@ -15,6 +15,7 @@ from .common import (
     _send_chunks,
     _truncate,
 )
+from .permissions import require_admin
 
 _OVERRIDE_MODES: dict[str, str] = {
     "always": "always",
@@ -151,6 +152,8 @@ def _build_links_view(
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
         return
+    if not await require_admin(update, context):
+        return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id
     storage.reactivate_chat(chat_id)
@@ -214,6 +217,8 @@ async def cmd_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_unlink(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
         return
+    if not await require_admin(update, context):
+        return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id
     storage.reactivate_chat(chat_id)
@@ -241,6 +246,8 @@ async def cmd_unlink(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_override(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
+        return
+    if not await require_admin(update, context):
         return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id

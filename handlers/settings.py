@@ -19,6 +19,7 @@ from .common import (
     _get_storage,
     _today_local,
 )
+from .permissions import require_admin
 
 PRESET_TIMEZONES: tuple[tuple[str, str], ...] = (
     ("Asia/Irkutsk", "Иркутск (UTC+8)"),
@@ -137,6 +138,8 @@ def _build_tz_menu(current_tz: str) -> tuple[str, InlineKeyboardMarkup]:
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
+        return
+    if not await require_admin(update, context):
         return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id

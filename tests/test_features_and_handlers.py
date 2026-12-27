@@ -130,6 +130,7 @@ def _make_callback_update(
         message=message,
         answer=answer,
         edit_message_text=edit_message_text,
+        from_user=SimpleNamespace(id=99, first_name="Member"),
     )
     chat = SimpleNamespace(id=chat_id, type="supergroup")
     return SimpleNamespace(
@@ -150,10 +151,15 @@ def _make_context(
     data = {"storage": storage, "parser": parser or AsyncMock()}
     if bot_data:
         data.update(bot_data)
+    if bot is None:
+        bot = AsyncMock()
+        bot.get_chat_member = AsyncMock(
+            return_value=SimpleNamespace(status="administrator")
+        )
     return SimpleNamespace(
         args=args or [],
-        application=SimpleNamespace(bot_data=data, bot=bot or AsyncMock()),
-        bot=bot or AsyncMock(),
+        application=SimpleNamespace(bot_data=data, bot=bot),
+        bot=bot,
     )
 
 
@@ -898,7 +904,7 @@ def test_cmd_setgroup_search_wizard_pagination_sync_and_ungroup(tmp_path: Path) 
     storage.close()
 
 
-def test_post_init_register_handlers_and_no_admin_checks() -> None:
+def test_post_init_register_handlers_and_bot_commands() -> None:
     app = SimpleNamespace(bot=SimpleNamespace(set_my_commands=AsyncMock()), add_handler=lambda h: added.append(h))
     added: list = []
     asyncio.run(handlers.post_init(app))
@@ -906,12 +912,6 @@ def test_post_init_register_handlers_and_no_admin_checks() -> None:
 
     handlers.register_handlers(app)
     assert len(added) >= 18
-
-    # Ensure no admin-only permission checks exist anywhere in handlers or scheduler_service.
-    for path in (*sorted((REPO_ROOT / "handlers").glob("*.py")), REPO_ROOT / "scheduler_service.py"):
-        src = path.read_text(encoding="utf-8")
-        for forbidden in ("get_chat_member", "get_chat_administrators", "ADMINISTRATOR", "is_admin"):
-            assert forbidden not in src, f"Unexpected admin check {forbidden!r} in {path.relative_to(REPO_ROOT)}"
 
     # Sanity: BOT_COMMANDS use valid Telegram lowercase names without leading slash.
     for cmd in handlers.BOT_COMMANDS:

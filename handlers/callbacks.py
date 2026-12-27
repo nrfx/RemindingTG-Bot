@@ -37,6 +37,7 @@ from .links_overrides import (
 )
 from .manual import _get_manual_remove_view
 from .pause_skip import _build_pause_view, _build_skip_view, _compute_skip_candidates
+from .permissions import require_admin
 from .settings import (
     PRESET_TIMEZONES,
     _build_settings_view,
@@ -50,16 +51,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not query or not update.effective_chat:
         return
 
+    data = query.data or ""
+    if data == "noop":
+        await query.answer()
+        return
+
+    if not await require_admin(update, context):
+        return
+
     storage = _get_storage(context)
     parser = _get_parser(context)
     chat_id = update.effective_chat.id
     storage.reactivate_chat(chat_id)
     chat = storage.get_chat_settings(chat_id)
-    data = query.data or ""
-
-    if data == "noop":
-        await query.answer()
-        return
 
     # ── Manual lesson removal ──
     if data == "rm:open":

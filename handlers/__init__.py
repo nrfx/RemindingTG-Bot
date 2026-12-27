@@ -12,6 +12,7 @@ from .group_sync import cmd_setgroup, cmd_sync, cmd_ungroup
 from .links_overrides import cmd_link, cmd_links, cmd_override, cmd_unlink
 from .manual import cmd_add, cmd_import, cmd_remove
 from .pause_skip import cmd_pause, cmd_resume, cmd_skip
+from .permissions import require_admin
 from .settings import PRESET_LEADS, PRESET_TIMEZONES, cmd_settings
 from .view import cmd_next, cmd_schedule, cmd_start, cmd_today
 
@@ -70,4 +71,5 @@ __all__ = [
     "handle_callback",
     "post_init",
     "register_handlers",
+    "require_admin",
 ]

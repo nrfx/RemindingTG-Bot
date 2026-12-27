@@ -20,6 +20,7 @@ from .common import (
     _today_local,
     _truncate,
 )
+from .permissions import require_admin
 
 _DURATION_RE = re.compile(r"^(\d+)\s*[дd]?$", re.IGNORECASE)
 
@@ -111,6 +112,8 @@ def _build_skip_view(
 async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
         return
+    if not await require_admin(update, context):
+        return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id
     storage.reactivate_chat(chat_id)
@@ -159,6 +162,8 @@ async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
+        return
+    if not await require_admin(update, context):
         return
     import handlers as _handlers_pkg
 
@@ -220,6 +225,8 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.effective_message:
+        return
+    if not await require_admin(update, context):
         return
     storage = _get_storage(context)
     chat_id = update.effective_chat.id
